@@ -1,0 +1,20 @@
+<div class="pub-page">
+  <div class="pub-glow" aria-hidden="true"></div>
+  <div class="pub-shell">
+    <header class="pub-header">
+      <div class="brand-lockup">
+        <span class="brand-badge">
+          <svg class="ekg-icon" viewBox="0 0 28 20" fill="none" aria-hidden="true">
+            <path d="M1 10h6l2.5-7 4 14 3.5-9.5L19 10h8" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <strong>{@title}</strong>
+      </div>
+      <a class="pub-link" href="/">Operator console →</a>
+    </header>
+    <main class="pub-main">{+body}</main>
+    <footer class="pub-footer muted">
+      <span>Powered by <strong>Pulse</strong> · Blood + Rain</span>
+    </footer>
+  </div>
+</div>

@@ -1,0 +1,22 @@
+namespace worker
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        let args = std.os.args()
+        let once = !args.is_empty() && args[0] == "--once"
+        let path = std.sys.Env.var("RAIN_DB") ?? "rain.db"
+        let allow_private = (std.sys.Env.var("PULSE_ALLOW_PRIVATE_IPS") ?? "0") == "1"
+        let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }
+        let result = try {
+            provide { sql.sqlite.Open(path, .{}), http.DnsLookup, http.ClientFetch(policy) } {
+                app.run_pulse_worker(once)
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("pulse-worker startup failed: ${std.text.show(err)}")
+                1u8
+            }
+        }
+        result
+    }
+}

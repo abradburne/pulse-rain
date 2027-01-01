@@ -1,0 +1,34 @@
+<div class="auth-stage">
+  <div class="auth-glow" aria-hidden="true"></div>
+  <main class="auth-card">
+    <div class="auth-brand">
+      <svg class="ekg-icon" viewBox="0 0 28 20" fill="none" aria-hidden="true">
+        <path d="M1 10h6l2.5-7 4 14 3.5-9.5L19 10h8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>PULSE</span>
+    </div>
+    <h1>Operator sign in</h1>
+    <p class="auth-sub">Real-time uptime telemetry &amp; incident response.</p>
+    <form class="auth-form" action="/auth/login" method="post" data-rain-form data-redirect="/">
+      {+csrf}
+      <label class="field"><span>Operator name</span><input name="name" autocomplete="username" maxlength="48" placeholder="ada" required></label>
+      <label class="field"><span>Password</span><input type="password" name="password" autocomplete="current-password" placeholder="At least 12 characters" minlength="12" required></label>
+      <label class="remember-row"><input type="checkbox" name="remember" value="1"><span>Keep session active for 30 days</span></label>
+      <button class="btn primary full" value="login">Sign in</button>
+      <div class="auth-alt">{+signup}</div>
+      <p class="auth-err" role="alert"></p>
+    </form>
+    <details class="auth-recover">
+      <summary><span class="recover">Use a recovery code</span><span class="back">Back to sign in</span></summary>
+      <p class="muted small-copy">Use a one-time operator recovery code (valid 15 minutes). Resetting signs out all devices.</p>
+      <form class="auth-form" action="/auth/recover" method="post" data-rain-form data-redirect="/">
+        {+csrf}
+        <label class="field"><span>Operator name</span><input name="name" autocomplete="username" maxlength="48" required></label>
+        <label class="field"><span>Recovery code</span><input type="password" name="code" autocomplete="one-time-code" minlength="64" maxlength="64" required></label>
+        <label class="field"><span>New password</span><input type="password" name="password" autocomplete="new-password" placeholder="At least 12 characters" minlength="12" required></label>
+        <button class="btn primary full">Reset password</button>
+        <p class="auth-err" role="alert"></p>
+      </form>
+    </details>
+  </main>
+</div>

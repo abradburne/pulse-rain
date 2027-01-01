@@ -1,0 +1,458 @@
+namespace app
+
+@derive(std.Json)
+priv struct CreateMonitorInput {
+    pub name: str,
+    pub kind: str = "http",
+    pub target: str,
+    pub method: str = "GET",
+    pub expected_status: i64 = 200,
+    pub keyword: str = "",
+    pub interval_sec: i64 = 60,
+    pub timeout_ms: i64 = 5000,
+    pub max_retries: i64 = 1,
+    pub group_name: str = "Services",
+}
+
+@derive(std.Json)
+priv struct UpdateMonitorInput {
+    pub name: Option<str> = .None,
+    pub target: Option<str> = .None,
+    pub method: Option<str> = .None,
+    pub expected_status: Option<i64> = .None,
+    pub keyword: Option<str> = .None,
+    pub interval_sec: Option<i64> = .None,
+    pub timeout_ms: Option<i64> = .None,
+    pub max_retries: Option<i64> = .None,
+    pub active: Option<bool> = .None,
+    pub group_name: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MonitorDetailPayload {
+    pub monitor: MonitorView,
+    pub incidents: Vec<Incident>,
+}
+
+@derive(std.Json)
+priv struct CreateNotifierInput {
+    pub name: str,
+    pub kind: str = "webhook",
+    pub url: str,
+    pub secret: str = "",
+}
+
+@derive(std.Json)
+priv struct NotifierSummary {
+    pub id: i64,
+    pub name: str,
+    pub kind: str,
+    pub url: str,
+    pub has_secret: bool,
+    pub active: bool,
+    pub created_at: i64,
+}
+
+@derive(std.Json)
+priv struct CreateMaintenanceInput {
+    pub title: str,
+    pub message: str = "",
+    pub starts_at: i64,
+    pub ends_at: i64,
+}
+
+@derive(std.Json)
+priv struct CreateBoardInput {
+    pub slug: str,
+    pub title: str,
+    pub description: str = "",
+    pub is_public: bool = true,
+    pub monitor_ids: Vec<i64> = [],
+}
+
+@derive(std.Json)
+priv struct UpdateBoardInput {
+    pub title: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub is_public: Option<bool> = .None,
+    pub monitor_ids: Option<Vec<i64>> = .None,
+}
+
+@derive(std.Json)
+priv struct BoardView {
+    pub id: i64,
+    pub slug: str,
+    pub title: str,
+    pub description: str,
+    pub is_public: bool,
+    pub monitor_ids: Vec<i64>,
+    pub created_at: i64,
+}
+
+@derive(std.Json)
+priv struct QueuedReply {
+    pub queued: bool,
+    pub job_id: i64,
+}
+
+priv fn api_get_dashboard(user: Principal) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    http.Response.json(200, build_dashboard(user.id, web_now())?)
+}
+
+priv fn api_create_monitor(user: Principal, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let input = std.json.decode_bytes<CreateMonitorInput>(req.body_bytes())
+        ?? return http.Response.error_json(400, "invalid_body", "Expected monitor JSON payload")
+    let name = input.name.trim()
+    let target = input.target.trim()
+    let kind = input.kind.trim()
+    let method = input.method.trim()
+    let group_name = input.group_name.trim()
+    let fields = Validation {}
+    fields.length("name", name, 1, 80)
+    fields.require("kind", valid_monitor_kind(kind), "invalid_kind")
+    fields.require("method", valid_monitor_method(method), "invalid_method")
+    fields.require("target", valid_monitor_target(kind, target), "invalid_target")
+    fields.require("expected_status", input.expected_status >= 100 && input.expected_status <= 599, "invalid_status")
+    fields.require("interval_sec", input.interval_sec >= 10 && input.interval_sec <= 86400, "invalid_interval")
+    fields.require("timeout_ms", input.timeout_ms >= 500 && input.timeout_ms <= 30000, "invalid_timeout")
+    fields.require("max_retries", input.max_retries >= 0 && input.max_retries <= 10, "invalid_retries")
+    if !fields.errors.is_empty() { return fields.response() }
+
+    let now = web_now()
+    let grp = if group_name.is_empty() { "Services" } else { group_name }
+    let created = sql.tx_write(|mut tx: sql.Tx| -> Monitor {
+        provide { sql.InTx(tx.id()) } {
+            let m = sql"INSERT INTO [monitors](owner_id, name, kind, target, method, expected_status, keyword, interval_sec, timeout_ms, max_retries, active, group_name, last_status, last_ping_ms, last_checked_at, fail_streak, created_at) VALUES(${user.id}, $name, $kind, $target, $method, ${input.expected_status}, ${input.keyword}, ${input.interval_sec}, ${input.timeout_ms}, ${input.max_retries}, 1, $grp, 'pending', 0, 0, 0, $now) RETURNING *".returning_one<Monitor>()?
+            live_change([user.id], [user.id])?
+            m
+        }
+    })?
+    http.Response.json(201, monitor_view_for(created, now)?)
+}
+
+priv fn api_get_monitor(user: Principal, id: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(mon) = sql"SELECT * FROM [monitors] WHERE id = $id AND owner_id = ${user.id}".query_opt<Monitor>()? else {
+        return http.Response.error_json(404, "not_found", "Monitor not found")
+    }
+    let incidents = sql"SELECT * FROM [incidents] WHERE monitor_id = $id ORDER BY started_at DESC, id DESC LIMIT 20".query_as<Incident>()?
+    http.Response.json(200, MonitorDetailPayload {
+        monitor: monitor_view_for(mon, web_now())?,
+        incidents,
+    })
+}
+
+priv fn api_update_monitor(user: Principal, id: i64, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let input = std.json.decode_bytes<UpdateMonitorInput>(req.body_bytes())
+        ?? return http.Response.error_json(400, "invalid_body", "Expected monitor update JSON")
+    let .Some(cur) = sql"SELECT * FROM [monitors] WHERE id = $id AND owner_id = ${user.id}".query_opt<Monitor>()? else {
+        return http.Response.error_json(404, "not_found", "Monitor not found")
+    }
+    let name = (input.name ?? cur.name).trim()
+    let target = (input.target ?? cur.target).trim()
+    let method = (input.method ?? cur.method).trim()
+    let expected_status = input.expected_status ?? cur.expected_status
+    let keyword = input.keyword ?? cur.keyword
+    let interval_sec = input.interval_sec ?? cur.interval_sec
+    let timeout_ms = input.timeout_ms ?? cur.timeout_ms
+    let max_retries = input.max_retries ?? cur.max_retries
+    let active = if input.active is .Some(a) { if a { 1i64 } else { 0i64 } } else { cur.active }
+    let group_name = (input.group_name ?? cur.group_name).trim()
+
+    let fields = Validation {}
+    fields.length("name", name, 1, 80)
+    fields.require("method", valid_monitor_method(method), "invalid_method")
+    fields.require("target", valid_monitor_target(cur.kind, target), "invalid_target")
+    fields.require("expected_status", expected_status >= 100 && expected_status <= 599, "invalid_status")
+    fields.require("interval_sec", interval_sec >= 10 && interval_sec <= 86400, "invalid_interval")
+    fields.require("timeout_ms", timeout_ms >= 500 && timeout_ms <= 30000, "invalid_timeout")
+    fields.require("max_retries", max_retries >= 0 && max_retries <= 10, "invalid_retries")
+    if !fields.errors.is_empty() { return fields.response() }
+
+    let updated = sql.tx_write(|mut tx: sql.Tx| -> Monitor {
+        provide { sql.InTx(tx.id()) } {
+            let m = sql"UPDATE [monitors] SET name = $name, target = $target, method = $method, expected_status = $expected_status, keyword = $keyword, interval_sec = $interval_sec, timeout_ms = $timeout_ms, max_retries = $max_retries, active = $active, group_name = $group_name WHERE id = $id RETURNING *".returning_one<Monitor>()?
+            live_change([user.id], [user.id])?
+            m
+        }
+    })?
+    http.Response.json(200, monitor_view_for(updated, web_now())?)
+}
+
+priv fn api_delete_monitor(user: Principal, id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if !delete_monitor_cascade(user.id, id)? {
+        return http.Response.error_json(404, "not_found", "Monitor not found")
+    }
+    http.Response.empty(204)
+}
+
+priv fn api_trigger_check(user: Principal, id: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let exists = sql"SELECT count(*) FROM [monitors] WHERE id = $id AND owner_id = ${user.id}".scalar<i64>()?
+    if exists == 0 { return http.Response.error_json(404, "not_found", "Monitor not found") }
+    let now = web_now()
+    let job_id = enqueue(JobSpec {
+        worker: "probe_once",
+        queue: "probes",
+        key: "probe-$id",
+        args: "$id",
+        priority: 9,
+        run_at: now,
+    }, now)?
+    http.Response.json(202, QueuedReply { queued: true, job_id })
+}
+
+priv fn api_list_incidents(user: Principal) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT * FROM [incidents] WHERE owner_id = ${user.id} ORDER BY started_at DESC, id DESC LIMIT 100".query_as<Incident>()?
+    http.Response.json(200, rows)
+}
+
+priv fn api_resolve_incident(user: Principal, id: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = web_now()
+    let resolved = sql.tx_write(|mut tx: sql.Tx| -> Option<Incident> {
+        provide { sql.InTx(tx.id()) } {
+            let .Some(inc) = sql"SELECT * FROM [incidents] WHERE id = $id AND owner_id = ${user.id}".query_opt<Incident>()? else { return .None }
+            let upd = sql"UPDATE [incidents] SET status = 'resolved', resolved_at = $now WHERE id = ${inc.id} RETURNING *".returning_one<Incident>()?
+            live_change([user.id], [user.id])?
+            .Some(upd)
+        }
+    })?
+    let .Some(inc) = resolved else { return http.Response.error_json(404, "not_found", "Incident not found") }
+    http.Response.json(200, inc)
+}
+
+priv fn api_list_notifiers(user: Principal) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT * FROM [notifiers] WHERE owner_id = ${user.id} ORDER BY id DESC".query_as<Notifier>()?
+    let out: Vec<NotifierSummary> = []
+    for n in rows {
+        out.push(NotifierSummary {
+            id: n.id,
+            name: n.name.clone(),
+            kind: n.kind.clone(),
+            url: n.url.clone(),
+            has_secret: !n.secret.is_empty(),
+            active: n.active != 0,
+            created_at: n.created_at,
+        })
+    }
+    http.Response.json(200, out)
+}
+
+priv fn api_create_notifier(user: Principal, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let input = std.json.decode_bytes<CreateNotifierInput>(req.body_bytes())
+        ?? return http.Response.error_json(400, "invalid_body", "Expected notifier JSON")
+    let name = input.name.trim()
+    let kind = input.kind.trim()
+    let url = input.url.trim()
+    let fields = Validation {}
+    fields.length("name", name, 1, 80)
+    fields.require("kind", valid_notifier_kind(kind), "invalid_kind")
+    fields.require("url", url.starts_with("https://") || url.starts_with("http://"), "invalid_url")
+    if !fields.errors.is_empty() { return fields.response() }
+    let now = web_now()
+    let n = sql"INSERT INTO [notifiers](owner_id, name, kind, url, secret, active, created_at) VALUES(${user.id}, $name, $kind, $url, ${input.secret}, 1, $now) RETURNING *".returning_one<Notifier>()?
+    http.Response.json(201, NotifierSummary {
+        id: n.id,
+        name: n.name,
+        kind: n.kind,
+        url: n.url,
+        has_secret: !n.secret.is_empty(),
+        active: n.active != 0,
+        created_at: n.created_at,
+    })
+}
+
+priv fn api_delete_notifier(user: Principal, id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let deleted = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            if sql"SELECT count(*) FROM [notifiers] WHERE id = $id AND owner_id = ${user.id}".scalar<i64>()? == 0 { return false }
+            let _ = sql"DELETE FROM [deliverys] WHERE notifier_id = $id".exec()?
+            let _ = sql"DELETE FROM [notifiers] WHERE id = $id".exec()?
+            true
+        }
+    })?
+    if !deleted { return http.Response.error_json(404, "not_found", "Notifier not found") }
+    http.Response.empty(204)
+}
+
+priv fn api_test_notifier(user: Principal, id: i64) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(n) = sql"SELECT * FROM [notifiers] WHERE id = $id AND owner_id = ${user.id}".query_opt<Notifier>()? else {
+        return http.Response.error_json(404, "not_found", "Notifier not found")
+    }
+    let .Some(mon) = sql"SELECT * FROM [monitors] WHERE owner_id = ${user.id} ORDER BY id ASC LIMIT 1".query_opt<Monitor>()? else {
+        return http.Response.error_json(400, "no_monitors", "Create at least one monitor before testing a webhook")
+    }
+    let now = web_now()
+    let inc = sql"INSERT INTO [incidents](monitor_id, owner_id, status, title, cause, started_at, resolved_at) VALUES(${mon.id}, ${user.id}, 'resolved', 'Test alert from Pulse', 'Manual webhook test', $now, $now) RETURNING *".returning_one<Incident>()?
+    let del = sql"INSERT INTO [deliverys](notifier_id, incident_id, event, status, http_status, error_text, sent_at) VALUES(${n.id}, ${inc.id}, 'incident.test', 'pending', 0, '', $now) RETURNING *".returning_one<Delivery>()?
+    http.Response.json(202, QueuedReply { queued: true, job_id: del.id })
+}
+
+priv fn api_list_deliveries(user: Principal) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT d.* FROM [deliverys] d JOIN [notifiers] n ON n.id = d.notifier_id WHERE n.owner_id = ${user.id} ORDER BY d.id DESC LIMIT 50".query_as<Delivery>()?
+    http.Response.json(200, rows)
+}
+
+priv fn api_list_maintenances(user: Principal) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT * FROM [maintenances] WHERE owner_id = ${user.id} ORDER BY starts_at DESC, id DESC LIMIT 50".query_as<Maintenance>()?
+    http.Response.json(200, rows)
+}
+
+priv fn api_create_maintenance(user: Principal, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let input = std.json.decode_bytes<CreateMaintenanceInput>(req.body_bytes())
+        ?? return http.Response.error_json(400, "invalid_body", "Expected maintenance JSON")
+    let title = input.title.trim()
+    let fields = Validation {}
+    fields.length("title", title, 1, 120)
+    fields.require("ends_at", input.ends_at > input.starts_at, "invalid_window")
+    if !fields.errors.is_empty() { return fields.response() }
+    let m = sql"INSERT INTO [maintenances](owner_id, title, message, starts_at, ends_at, active) VALUES(${user.id}, $title, ${input.message}, ${input.starts_at}, ${input.ends_at}, 1) RETURNING *".returning_one<Maintenance>()?
+    http.Response.json(201, m)
+}
+
+priv fn api_delete_maintenance(user: Principal, id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    if sql"DELETE FROM [maintenances] WHERE id = $id AND owner_id = ${user.id}".exec()? == 0 {
+        return http.Response.error_json(404, "not_found", "Maintenance not found")
+    }
+    http.Response.empty(204)
+}
+
+priv fn board_view_for(b: Board) -> BoardView needs { sql.Db } fails { sql.Error } {
+    let links = sql"SELECT * FROM [boardmonitors] WHERE board_id = ${b.id} ORDER BY sort_order ASC, id ASC".query_as<BoardMonitor>()?
+    let ids: Vec<i64> = []
+    for l in links { ids.push(l.monitor_id) }
+    BoardView {
+        id: b.id,
+        slug: b.slug.clone(),
+        title: b.title.clone(),
+        description: b.description.clone(),
+        is_public: b.is_public != 0,
+        monitor_ids: ids,
+        created_at: b.created_at,
+    }
+}
+
+priv fn api_list_boards(user: Principal) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT * FROM [boards] WHERE owner_id = ${user.id} ORDER BY id DESC".query_as<Board>()?
+    let out: Vec<BoardView> = []
+    for b in rows { out.push(board_view_for(b)?) }
+    http.Response.json(200, out)
+}
+
+priv fn api_create_board(user: Principal, req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let input = std.json.decode_bytes<CreateBoardInput>(req.body_bytes())
+        ?? return http.Response.error_json(400, "invalid_body", "Expected status page JSON")
+    let slug = input.slug.trim()
+    let title = input.title.trim()
+    let fields = Validation {}
+    fields.require("slug", valid_slug(slug), "invalid_slug")
+    fields.length("title", title, 1, 100)
+    if !fields.errors.is_empty() { return fields.response() }
+    let now = web_now()
+    let pub_flag = if input.is_public { 1i64 } else { 0i64 }
+    let created = sql.tx_write(|mut tx: sql.Tx| -> Board {
+        provide { sql.InTx(tx.id()) } {
+            let b = sql"INSERT INTO [boards](owner_id, slug, title, description, is_public, created_at) VALUES(${user.id}, $slug, $title, ${input.description}, $pub_flag, $now) RETURNING *".returning_one<Board>()?
+            let order = 0i64
+            for mid in input.monitor_ids {
+                if sql"SELECT count(*) FROM [monitors] WHERE id = $mid AND owner_id = ${user.id}".scalar<i64>()? > 0 {
+                    let _ = sql"INSERT INTO [boardmonitors](board_id, monitor_id, sort_order) VALUES(${b.id}, $mid, $order) ON CONFLICT DO NOTHING".exec()?
+                    order += 1
+                }
+            }
+            b
+        }
+    })?
+    http.Response.json(201, board_view_for(created)?)
+}
+
+priv fn api_update_board(user: Principal, id: i64, req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let input = std.json.decode_bytes<UpdateBoardInput>(req.body_bytes())
+        ?? return http.Response.error_json(400, "invalid_body", "Expected status page update JSON")
+    let .Some(cur) = sql"SELECT * FROM [boards] WHERE id = $id AND owner_id = ${user.id}".query_opt<Board>()? else {
+        return http.Response.error_json(404, "not_found", "Status page not found")
+    }
+    let title = (input.title ?? cur.title).trim()
+    let description = input.description ?? cur.description
+    let pub_flag = if input.is_public is .Some(p) { if p { 1i64 } else { 0i64 } } else { cur.is_public }
+    let updated = sql.tx_write(|mut tx: sql.Tx| -> Board {
+        provide { sql.InTx(tx.id()) } {
+            let b = sql"UPDATE [boards] SET title = $title, description = $description, is_public = $pub_flag WHERE id = $id RETURNING *".returning_one<Board>()?
+            if input.monitor_ids is .Some(mids) {
+                let _ = sql"DELETE FROM [boardmonitors] WHERE board_id = $id".exec()?
+                let order = 0i64
+                for mid in mids {
+                    if sql"SELECT count(*) FROM [monitors] WHERE id = $mid AND owner_id = ${user.id}".scalar<i64>()? > 0 {
+                        let _ = sql"INSERT INTO [boardmonitors](board_id, monitor_id, sort_order) VALUES($id, $mid, $order) ON CONFLICT DO NOTHING".exec()?
+                        order += 1
+                    }
+                }
+            }
+            b
+        }
+    })?
+    http.Response.json(200, board_view_for(updated)?)
+}
+
+priv fn api_delete_board(user: Principal, id: i64) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let deleted = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            if sql"SELECT count(*) FROM [boards] WHERE id = $id AND owner_id = ${user.id}".scalar<i64>()? == 0 { return false }
+            let _ = sql"DELETE FROM [boardmonitors] WHERE board_id = $id".exec()?
+            let _ = sql"DELETE FROM [boards] WHERE id = $id".exec()?
+            true
+        }
+    })?
+    if !deleted { return http.Response.error_json(404, "not_found", "Status page not found") }
+    http.Response.empty(204)
+}
+
+priv fn api_public_status_slug(slug: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(board) = build_public_board(slug, web_now())? else {
+        return http.Response.error_json(404, "not_found", "Public status page not found")
+    }
+    http.Response.json(200, board)
+}
+
+priv fn api_public_status(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    api_public_status_slug(query_param(req, "slug"))?
+}
+
+priv fn render_public_status_html(board: PublicBoardPayload) -> str {
+    let badge_class = if board.overall_status == "operational" { "ok" } else if board.overall_status == "degraded" { "warn" } else { "down" }
+    let badge_text = if board.overall_status == "operational" { "All Systems Operational" } else if board.overall_status == "degraded" { "Partial Service Degradation" } else { "Major Service Outage" }
+    let out = "<section class=\"pub-hero pub-$badge_class\"><div class=\"pub-dot\"></div><div><h1>${html_escape(board.title)}</h1><p>${html_escape(board.description)}</p><span class=\"pub-banner\">$badge_text</span></div></section>"
+    if !board.maintenances.is_empty() {
+        out.push("<section class=\"pub-maint\"><h2>Scheduled Maintenance</h2>")
+        for m in board.maintenances {
+            out.push("<div class=\"pub-maint-card\"><strong>${html_escape(m.title)}</strong><p>${html_escape(m.message)}</p></div>")
+        }
+        out.push("</section>")
+    }
+    out.push("<section class=\"pub-monitors\"><h2>Services</h2>")
+    if board.monitors.is_empty() {
+        out.push("<p class=\"muted\">No monitors attached to this status page yet.</p>")
+    }
+    for m in board.monitors {
+        let pct_whole = m.uptime_24h / 100
+        let pct_frac = m.uptime_24h % 100
+        let frac_str = if pct_frac < 10 { "0$pct_frac" } else { "$pct_frac" }
+        let st_cls = if m.last_status == "up" { "up" } else if m.last_status == "down" { "down" } else if m.last_status == "degraded" { "degraded" } else { "pending" }
+        out.push("<article class=\"pub-row\"><div class=\"pub-row-head\"><div><span class=\"pill pill-$st_cls\">${html_escape(m.last_status)}</span> <strong>${html_escape(m.name)}</strong> <span class=\"muted\">${html_escape(m.group_name)}</span></div><div class=\"pub-meta\"><span>$pct_whole.$frac_str% (24h)</span> <span>${m.last_ping_ms} ms</span></div></div><div class=\"sparkbar\">")
+        for b in m.bars {
+            out.push("<span class=\"bar bar-${html_escape(b.status)}\" title=\"${html_escape(b.status)} • ${b.ping_ms}ms\"></span>")
+        }
+        out.push("</div></article>")
+    }
+    out.push("</section>")
+    if !board.incidents.is_empty() {
+        out.push("<section class=\"pub-incidents\"><h2>Recent Incidents</h2>")
+        for inc in board.incidents {
+            out.push("<div class=\"pub-inc\"><span class=\"pill pill-${html_escape(inc.status)}\">${html_escape(inc.status)}</span> <strong>${html_escape(inc.title)}</strong> — <span class=\"muted\">${html_escape(inc.cause)}</span></div>")
+        }
+        out.push("</section>")
+    }
+    out
+}
+
+priv fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}

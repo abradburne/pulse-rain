@@ -1,0 +1,939 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Rain",
+    "version": "0.0.1"
+  },
+  "x-rain-pages": [
+    "/status",
+    "/status/{slug}"
+  ],
+  "components": {
+    "securitySchemes": {
+      "session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "rain_session",
+        "x-rain-production-name": "__Host-rain_session",
+        "description": "Use the browser cookie jar. Production uses __Host-rain_session with Secure and Path=/."
+      }
+    }
+  },
+  "security": [
+    {
+      "session": []
+    }
+  ],
+  "paths": {
+    "/auth/register": {
+      "post": {
+        "operationId": "register",
+        "description": "Send credentials in the request body only. Each credential field must be unique. On success the session replaces the guest CSRF seed. Fetch a new token for the next write.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "invitation": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "name",
+                  "password"
+                ]
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "invitation": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "_csrf": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "password",
+                  "_csrf"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "Native form redirect to /"
+          },
+          "400": {
+            "description": "Malformed JSON, repeated credential keys, ambiguous headers or unexpected query string"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "409": {
+            "description": "Registration conflict"
+          },
+          "413": {
+            "description": "Request exceeds 8192 bytes"
+          },
+          "415": {
+            "description": "Unsupported media type"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again next minute"
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Required on JSON writes. Native forms send _csrf in the body instead."
+          }
+        ]
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "operationId": "login",
+        "description": "Send credentials in the request body only. Each credential field must be unique. On success the session replaces the guest CSRF seed. Fetch a new token for the next write.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "remember": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "name",
+                  "password"
+                ]
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "remember": {
+                    "type": "string"
+                  },
+                  "_csrf": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "password",
+                  "_csrf"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "Native form redirect to /"
+          },
+          "400": {
+            "description": "Malformed JSON, repeated credential keys, ambiguous headers or unexpected query string"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "413": {
+            "description": "Request exceeds 8192 bytes"
+          },
+          "415": {
+            "description": "Unsupported media type"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Try again next minute"
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Required on JSON writes. Native forms send _csrf in the body instead."
+          }
+        ]
+      }
+    },
+    "/auth/recover": {
+      "post": {
+        "operationId": "recoverPassword",
+        "description": "Signed-out recovery. Operator code is single use and expires in 15 minutes. Send secrets only in the request body. Sign in again after success.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Required for JSON requests. Native forms use _csrf."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "code": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "minLength": 64,
+                    "maxLength": 64
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "description": "New password, 12 to 256 UTF-8 bytes"
+                  }
+                },
+                "required": [
+                  "name",
+                  "code",
+                  "password"
+                ]
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "code": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "minLength": 64,
+                    "maxLength": 64
+                  },
+                  "password": {
+                    "type": "string",
+                    "writeOnly": true,
+                    "description": "New password, 12 to 256 UTF-8 bytes"
+                  },
+                  "_csrf": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "name",
+                  "code",
+                  "password",
+                  "_csrf"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Credentials replaced and sessions revoked. Fetch a new CSRF token before signing in."
+          },
+          "303": {
+            "description": "Native form redirect to /"
+          },
+          "400": {
+            "description": "Malformed input or unexpected query string"
+          },
+          "403": {
+            "description": "Denied by origin, CSRF or recovery policy"
+          },
+          "409": {
+            "description": "Sign out before recovery"
+          },
+          "413": {
+            "description": "Request exceeds 8192 bytes"
+          },
+          "415": {
+            "description": "Unsupported media type"
+          },
+          "422": {
+            "description": "Invalid account name or password length"
+          },
+          "429": {
+            "description": "Try again next minute"
+          }
+        }
+      }
+    },
+    "/auth/me": {
+      "get": {
+        "operationId": "me",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "description": "Revoke the session and clear both browser cookies. Fetch a fresh CSRF token before signing in again.",
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "303": {
+            "description": "Native form redirect to /"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Origin, CSRF or authorization denied"
+          },
+          "422": {
+            "description": "Invalid fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "field": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "field",
+                          "code"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Required on JSON writes. Native forms send _csrf in the body instead."
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "_csrf": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "_csrf"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/live/{topic}": {
+      "get": {
+        "operationId": "subscribe",
+        "responses": {
+          "101": {
+            "description": "Success"
+          },
+          "401": {
+            "description": "Sign in required or invalid credentials"
+          },
+          "403": {
+            "description": "Denied by policy or origin"
+          }
+        },
+        "parameters": [
+          {
+            "name": "topic",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(me|0|[1-9][0-9]{0,18})(,(me|0|[1-9][0-9]{0,18})){0,7}$"
+            }
+          }
+        ],
+        "description": "Subscribe to one to eight unique comma-separated topics. me binds to the current account. Each numeric topic must be authorized. Refetch after changed or reconnect."
+      }
+    },
+    "/auth/csrf": {
+      "get": {
+        "operationId": "csrf",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Token for the current browser session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "token": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "token"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/public/status": {
+      "get": {
+        "operationId": "publicStatusJson",
+        "x-rain-route": true,
+        "x-rain-auth": "public",
+        "security": [],
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Public status JSON"
+          }
+        },
+        "x-rain-cors": true
+      }
+    },
+    "/api/dashboard": {
+      "get": {
+        "operationId": "getDashboard",
+        "x-rain-route": true,
+        "responses": {
+          "200": {
+            "description": "Dashboard snapshot"
+          }
+        }
+      }
+    },
+    "/api/monitors": {
+      "post": {
+        "operationId": "createMonitor",
+        "x-rain-route": true,
+        "responses": {
+          "201": {
+            "description": "Monitor created"
+          }
+        }
+      }
+    },
+    "/api/monitors/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getMonitor",
+        "x-rain-route": true,
+        "responses": {
+          "200": {
+            "description": "Monitor detail"
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateMonitor",
+        "x-rain-route": true,
+        "responses": {
+          "200": {
+            "description": "Monitor updated"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteMonitor",
+        "x-rain-route": true,
+        "responses": {
+          "204": {
+            "description": "Monitor deleted"
+          }
+        }
+      }
+    },
+    "/api/monitors/{id}/check": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "triggerCheck",
+        "x-rain-route": true,
+        "responses": {
+          "202": {
+            "description": "Check queued"
+          }
+        }
+      }
+    },
+    "/api/incidents": {
+      "get": {
+        "operationId": "listIncidents",
+        "x-rain-route": true,
+        "responses": {
+          "200": {
+            "description": "Incidents list"
+          }
+        }
+      }
+    },
+    "/api/incidents/{id}/resolve": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "resolveIncident",
+        "x-rain-route": true,
+        "responses": {
+          "200": {
+            "description": "Incident resolved"
+          }
+        }
+      }
+    },
+    "/api/notifiers": {
+      "get": {
+        "operationId": "listNotifiers",
+        "x-rain-route": true,
+        "responses": {
+          "200": {
+            "description": "Notifiers list"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createNotifier",
+        "x-rain-route": true,
+        "responses": {
+          "201": {
+            "description": "Notifier created"
+          }
+        }
+      }
+    },
+    "/api/notifiers/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "deleteNotifier",
+        "x-rain-route": true,
+        "responses": {
+          "204": {
+            "description": "Notifier deleted"
+          }
+        }
+      }
+    },
+    "/api/notifiers/{id}/test": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "testNotifier",
+        "x-rain-route": true,
+        "responses": {
+          "202": {
+            "description": "Test delivery queued"
+          }
+        }
+      }
+    },
+    "/api/deliveries": {
+      "get": {
+        "operationId": "listDeliveries",
+        "x-rain-route": true,
+        "responses": {
+          "200": {
+            "description": "Deliveries list"
+          }
+        }
+      }
+    },
+    "/api/maintenances": {
+      "get": {
+        "operationId": "listMaintenances",
+        "x-rain-route": true,
+        "responses": {
+          "200": {
+            "description": "Maintenance windows"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createMaintenance",
+        "x-rain-route": true,
+        "responses": {
+          "201": {
+            "description": "Maintenance window created"
+          }
+        }
+      }
+    },
+    "/api/maintenances/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "deleteMaintenance",
+        "x-rain-route": true,
+        "responses": {
+          "204": {
+            "description": "Maintenance deleted"
+          }
+        }
+      }
+    },
+    "/api/boards": {
+      "get": {
+        "operationId": "listBoards",
+        "x-rain-route": true,
+        "responses": {
+          "200": {
+            "description": "Status pages"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createBoard",
+        "x-rain-route": true,
+        "responses": {
+          "201": {
+            "description": "Status page created"
+          }
+        }
+      }
+    },
+    "/api/boards/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "put": {
+        "operationId": "updateBoard",
+        "x-rain-route": true,
+        "responses": {
+          "200": {
+            "description": "Status page updated"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteBoard",
+        "x-rain-route": true,
+        "responses": {
+          "204": {
+            "description": "Status page deleted"
+          }
+        }
+      }
+    },
+    "/api/public/status/{slug}": {
+      "parameters": [
+        {
+          "name": "slug",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "publicStatusBySlug",
+        "x-rain-route": true,
+        "x-rain-auth": "public",
+        "x-rain-cors": true,
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public status JSON"
+          }
+        }
+      }
+    }
+  }
+}

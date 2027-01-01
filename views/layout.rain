@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{@title}</title>
+<link rel="stylesheet" href="/assets/pulse.css">
+</head><body>
+<div id="rain-flash" role="status" aria-live="polite">{@flash}</div>
+<div id="rain-page">{+content}</div>
+{+runtime}
+<script src="/assets/pulse.js" defer></script>
+</body></html>

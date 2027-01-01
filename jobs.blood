@@ -1,0 +1,28 @@
+namespace app
+
+priv fn schedules() -> Vec<Schedule> {
+    [Schedule { name:"prune_jobs",interval:86400,spec:JobSpec { worker:"prune",queue:"maintenance",key:"completed" } }]
+}
+
+// Queues owned by external (out-of-transaction) workers.
+// Run each declared queue with a dedicated `jobs worker QUEUE` process.
+priv fn external_queues() -> Vec<str> { [] }
+
+priv fn perform_job(job: Job, now: i64) needs { sql.Db } fails { sql.Error } {
+    if job.worker == "prune" {
+        let cutoff = now - 604800
+        let _ = sql"DELETE FROM rain_jobs WHERE state IN ('completed','cancelled') AND updated_at<$cutoff".exec()?
+        return
+    }
+    fail sql.Error.Usage
+}
+
+// Run one claimed external job outside any database transaction (file conversion, outbound HTTP, webhooks).
+// Renew long leases with `renew_job(job, job_clock())?`, check `worker_stopping()` between steps,
+// and tag outbound effects with `job_effect_key(job)`.
+// Return "" on success or a short non-empty error label to retry with backoff.
+priv fn perform_external_job(_job: Job, _now: i64) -> str
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env } fails { sql.Error }
+{
+    "unknown_external_worker"
+}

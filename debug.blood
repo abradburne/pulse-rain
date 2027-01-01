@@ -1,0 +1,48 @@
+namespace app
+
+// Supply synthetic JSON and seed disposable rows for app-specific replay and `rain audit`.
+priv fn replay_fixture(method: str, pattern: str, cookie: str, _status: i64) -> str
+    needs { http.App, sql.Db, Sessions, std.sys.Clock, std.sys.Random } fails { sql.Error }
+{
+    let token = cookie_value(cookie, "rain_session")
+    let actor: Option<Principal> = if token.is_empty() { .None } else { Sessions.resolve(token, false)? }
+    let owner_id = if actor is .Some(u) { u.id } else { 1i64 }
+    let now = web_now()
+
+    if sql"SELECT count(*) FROM [monitors] WHERE id = 1".scalar<i64>()? == 0 {
+        let _ = sql"INSERT INTO [monitors](id, owner_id, name, kind, target, method, expected_status, keyword, interval_sec, timeout_ms, max_retries, active, group_name, last_status, last_ping_ms, last_checked_at, fail_streak, created_at) VALUES(1, $owner_id, 'Audit API', 'http', 'https://example.com', 'GET', 200, '', 60, 5000, 1, 1, 'Core', 'up', 25, $now, 0, $now)".exec()?
+    }
+    if sql"SELECT count(*) FROM [incidents] WHERE id = 1".scalar<i64>()? == 0 {
+        let _ = sql"INSERT INTO [incidents](id, monitor_id, owner_id, status, title, cause, started_at, resolved_at) VALUES(1, 1, $owner_id, 'open', 'Audit API is down', 'timeout', $now, 0)".exec()?
+    }
+    if sql"SELECT count(*) FROM [notifiers] WHERE id = 1".scalar<i64>()? == 0 {
+        let _ = sql"INSERT INTO [notifiers](id, owner_id, name, kind, url, secret, active, created_at) VALUES(1, $owner_id, 'Audit Hook', 'webhook', 'https://hooks.example.com/a', 'sec', 1, $now)".exec()?
+    }
+    if sql"SELECT count(*) FROM [maintenances] WHERE id = 1".scalar<i64>()? == 0 {
+        let _ = sql"INSERT INTO [maintenances](id, owner_id, title, message, starts_at, ends_at, active) VALUES(1, $owner_id, 'Audit Window', 'Upgrade', $now, ${now + 3600}, 1)".exec()?
+    }
+    if sql"SELECT count(*) FROM [boards] WHERE id = 1".scalar<i64>()? == 0 {
+        let _ = sql"INSERT INTO [boards](id, owner_id, slug, title, description, is_public, created_at) VALUES(1, $owner_id, 'sample', 'Audit Status', 'Status', 1, $now)".exec()?
+    }
+
+    if method == "GET" || method == "HEAD" || method == "DELETE" { return "" }
+    if pattern == "/api/monitors" {
+        return r#"{"name":"Probe Target","kind":"http","target":"https://example.com/ok","expected_status":200,"interval_sec":60,"max_retries":1,"group_name":"Core"}"#
+    }
+    if pattern == "/api/monitors/{id}" {
+        return r#"{"name":"Probe Target Updated","active":true}"#
+    }
+    if pattern == "/api/notifiers" {
+        return r#"{"name":"Ops Hook","kind":"webhook","url":"https://hooks.example.com/pulse","secret":"demo"}"#
+    }
+    if pattern == "/api/maintenances" {
+        return "{\"title\":\"Planned Upgrade\",\"message\":\"Brief pause\",\"starts_at\":$now,\"ends_at\":${now + 1800}}"
+    }
+    if pattern == "/api/boards" {
+        return r#"{"slug":"status-demo","title":"Demo Status","description":"Public board","is_public":true,"monitor_ids":[1]}"#
+    }
+    if pattern == "/api/boards/{id}" {
+        return r#"{"title":"Demo Status Updated","is_public":true,"monitor_ids":[1]}"#
+    }
+    "{}"
+}

@@ -1,0 +1,333 @@
+namespace app
+
+@derive(std.Json)
+pub struct HeartbeatBar {
+    pub status: str,
+    pub http_status: i64,
+    pub ping_ms: i64,
+    pub message: str,
+    pub checked_at: i64,
+}
+
+@derive(std.Json)
+pub struct MonitorView {
+    pub id: i64,
+    pub name: str,
+    pub kind: str,
+    pub target: str,
+    pub method: str,
+    pub expected_status: i64,
+    pub keyword: str,
+    pub interval_sec: i64,
+    pub timeout_ms: i64,
+    pub max_retries: i64,
+    pub active: bool,
+    pub group_name: str,
+    pub last_status: str,
+    pub last_ping_ms: i64,
+    pub last_checked_at: i64,
+    pub uptime_24h: i64,
+    pub avg_ping_ms: i64,
+    pub bars: Vec<HeartbeatBar>,
+}
+
+@derive(std.Json)
+pub struct DashboardSummary {
+    pub total: i64,
+    pub up: i64,
+    pub down: i64,
+    pub paused: i64,
+    pub pending: i64,
+    pub open_incidents: i64,
+    pub avg_uptime_24h: i64,
+    pub avg_ping_ms: i64,
+}
+
+@derive(std.Json)
+pub struct DashboardPayload {
+    pub summary: DashboardSummary,
+    pub monitors: Vec<MonitorView>,
+    pub incidents: Vec<Incident>,
+    pub active_maintenance: Vec<Maintenance>,
+}
+
+@derive(std.Json)
+pub struct PublicMonitorView {
+    pub name: str,
+    pub group_name: str,
+    pub last_status: str,
+    pub last_ping_ms: i64,
+    pub uptime_24h: i64,
+    pub bars: Vec<HeartbeatBar>,
+}
+
+@derive(std.Json)
+pub struct PublicIncidentView {
+    pub title: str,
+    pub status: str,
+    pub cause: str,
+    pub started_at: i64,
+    pub resolved_at: i64,
+}
+
+@derive(std.Json)
+pub struct PublicBoardPayload {
+    pub slug: str,
+    pub title: str,
+    pub description: str,
+    pub overall_status: str,
+    pub monitors: Vec<PublicMonitorView>,
+    pub incidents: Vec<PublicIncidentView>,
+    pub maintenances: Vec<Maintenance>,
+}
+
+@derive(std.Json)
+pub struct ProbeOutcome {
+    pub status: str,
+    pub http_status: i64,
+    pub ping_ms: i64,
+    pub message: str,
+}
+
+priv fn valid_monitor_kind(kind: str) -> bool {
+    kind == "http" || kind == "keyword" || kind == "tcp"
+}
+
+priv fn valid_monitor_method(method: str) -> bool {
+    method == "GET" || method == "HEAD"
+}
+
+priv fn valid_monitor_target(kind: str, target: str) -> bool {
+    let t = target.trim()
+    if t.is_empty() || t.len() > 512 || t.contains(" ") || t.contains("\n") || t.contains("\r") { return false }
+    if kind == "tcp" {
+        let .Ok(pair) = try std.text.split_once(t, ":") else { return false }
+        let port = std.num.parse_u64(pair.after) ?? 0
+        return !pair.before.is_empty() && port >= 1 && port <= 65535
+    }
+    t.starts_with("https://") || t.starts_with("http://")
+}
+
+priv fn valid_slug(slug: str) -> bool {
+    if slug.is_empty() || slug.len() > 64 { return false }
+    for i in 0..slug.len() {
+        let b = slug.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    !slug.starts_with("-") && !slug.ends_with("-")
+}
+
+priv fn valid_notifier_kind(kind: str) -> bool {
+    kind == "webhook" || kind == "slack" || kind == "discord"
+}
+
+priv fn in_maintenance(owner_id: i64, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM [maintenances] WHERE owner_id = $owner_id AND active = 1 AND starts_at <= $now AND ends_at >= $now".scalar<i64>()? > 0
+}
+
+// Records one heartbeat, updates monitor state, opens/resolves incidents, queues webhook
+// deliveries, and notifies live WebSocket subscribers inside one transaction.
+pub fn record_probe_result(monitor_id: i64, outcome: ProbeOutcome, now: i64) -> bool
+    needs { sql.Db } fails { sql.Error }
+{
+    let result = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            let .Some(mon) = sql"SELECT * FROM [monitors] WHERE id = $monitor_id".query_opt<Monitor>()? else { return false }
+            let raw_ok = outcome.status == "up"
+            let next_streak = if raw_ok { 0i64 } else { mon.fail_streak + 1 }
+            let effective_status = if raw_ok {
+                "up"
+            } else if next_streak <= mon.max_retries {
+                "degraded"
+            } else {
+                "down"
+            }
+
+            let _ = sql"INSERT INTO [heartbeats](monitor_id, status, http_status, ping_ms, message, checked_at) VALUES($monitor_id, $effective_status, ${outcome.http_status}, ${outcome.ping_ms}, ${outcome.message}, $now)".exec()?
+            let _ = sql"UPDATE [monitors] SET last_status = $effective_status, last_ping_ms = ${outcome.ping_ms}, last_checked_at = $now, fail_streak = $next_streak WHERE id = $monitor_id".exec()?
+
+            // Trim old heartbeats beyond 500 per monitor to keep SQLite bounded.
+            let _ = sql"DELETE FROM [heartbeats] WHERE monitor_id = $monitor_id AND id NOT IN (SELECT id FROM [heartbeats] WHERE monitor_id = $monitor_id ORDER BY checked_at DESC, id DESC LIMIT 500)".exec()?
+
+            let open_inc = sql"SELECT * FROM [incidents] WHERE monitor_id = $monitor_id AND status = 'open' ORDER BY id DESC LIMIT 1".query_opt<Incident>()?
+            let suppressed = in_maintenance(mon.owner_id, now)?
+
+            if effective_status == "down" && open_inc.is_none() {
+                let title = "${mon.name} is down"
+                let inc = sql"INSERT INTO [incidents](monitor_id, owner_id, status, title, cause, started_at, resolved_at) VALUES($monitor_id, ${mon.owner_id}, 'open', $title, ${outcome.message}, $now, 0) RETURNING *".returning_one<Incident>()?
+                if !suppressed {
+                    queue_incident_deliveries(mon.owner_id, inc.id, "incident.opened", now)?
+                }
+            } else if effective_status == "up" {
+                if open_inc is .Some(inc) {
+                    let _ = sql"UPDATE [incidents] SET status = 'resolved', resolved_at = $now WHERE id = ${inc.id}".exec()?
+                    if !suppressed {
+                        queue_incident_deliveries(mon.owner_id, inc.id, "incident.resolved", now)?
+                    }
+                }
+            }
+
+            live_change([mon.owner_id], [mon.owner_id])?
+            true
+        }
+    })?
+    result
+}
+
+priv fn queue_incident_deliveries(owner_id: i64, incident_id: i64, event: str, now: i64)
+    needs { sql.Db } fails { sql.Error }
+{
+    let notifiers = sql"SELECT * FROM [notifiers] WHERE owner_id = $owner_id AND active = 1 ORDER BY id".query_as<Notifier>()?
+    for n in notifiers {
+        let _ = sql"INSERT INTO [deliverys](notifier_id, incident_id, event, status, http_status, error_text, sent_at) VALUES(${n.id}, $incident_id, $event, 'pending', 0, '', $now)".exec()?
+    }
+}
+
+priv fn monitor_view_for(mon: Monitor, now: i64) -> MonitorView needs { sql.Db } fails { sql.Error } {
+    let since_24h = now - 86400
+    let recent = sql"SELECT * FROM [heartbeats] WHERE monitor_id = ${mon.id} ORDER BY checked_at DESC, id DESC LIMIT 40".query_as<Heartbeat>()?
+    let bars: Vec<HeartbeatBar> = []
+    let i = recent.len()
+    while i > 0 {
+        i -= 1
+        let h = recent[i].clone()
+        bars.push(HeartbeatBar {
+            status: h.status,
+            http_status: h.http_status,
+            ping_ms: h.ping_ms,
+            message: h.message,
+            checked_at: h.checked_at,
+        })
+    }
+    let total_24h = sql"SELECT count(*) FROM [heartbeats] WHERE monitor_id = ${mon.id} AND checked_at >= $since_24h".scalar<i64>()?
+    let up_24h = sql"SELECT count(*) FROM [heartbeats] WHERE monitor_id = ${mon.id} AND checked_at >= $since_24h AND status = 'up'".scalar<i64>()?
+    // Store uptime as basis points (e.g. 9995 = 99.95%) so integer JSON stays exact.
+    let uptime_24h = if total_24h == 0 { 10000i64 } else { (up_24h * 10000i64) / total_24h }
+    let ping_sum = sql"SELECT coalesce(sum(ping_ms), 0) FROM [heartbeats] WHERE monitor_id = ${mon.id} AND checked_at >= $since_24h AND status = 'up'".scalar<i64>()?
+    let avg_ping_ms = if up_24h == 0 { 0i64 } else { ping_sum / up_24h }
+
+    MonitorView {
+        id: mon.id,
+        name: mon.name.clone(),
+        kind: mon.kind.clone(),
+        target: mon.target.clone(),
+        method: mon.method.clone(),
+        expected_status: mon.expected_status,
+        keyword: mon.keyword.clone(),
+        interval_sec: mon.interval_sec,
+        timeout_ms: mon.timeout_ms,
+        max_retries: mon.max_retries,
+        active: mon.active != 0,
+        group_name: mon.group_name.clone(),
+        last_status: mon.last_status.clone(),
+        last_ping_ms: mon.last_ping_ms,
+        last_checked_at: mon.last_checked_at,
+        uptime_24h,
+        avg_ping_ms,
+        bars,
+    }
+}
+
+priv fn build_dashboard(owner_id: i64, now: i64) -> DashboardPayload needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT * FROM [monitors] WHERE owner_id = $owner_id ORDER BY group_name, name, id".query_as<Monitor>()?
+    let views: Vec<MonitorView> = []
+    let up = 0i64
+    let down = 0i64
+    let paused = 0i64
+    let pending = 0i64
+    let uptime_sum = 0i64
+    let ping_sum = 0i64
+    let ping_count = 0i64
+
+    for m in rows {
+        let mv = monitor_view_for(m, now)?
+        if !mv.active { paused += 1 }
+        else if mv.last_status == "up" { up += 1 }
+        else if mv.last_status == "down" || mv.last_status == "degraded" { down += 1 }
+        else { pending += 1 }
+        uptime_sum += mv.uptime_24h
+        if mv.avg_ping_ms > 0 { ping_sum += mv.avg_ping_ms; ping_count += 1 }
+        views.push(mv)
+    }
+    let incidents = sql"SELECT * FROM [incidents] WHERE owner_id = $owner_id ORDER BY started_at DESC, id DESC LIMIT 30".query_as<Incident>()?
+    let open_incidents = sql"SELECT count(*) FROM [incidents] WHERE owner_id = $owner_id AND status = 'open'".scalar<i64>()?
+    let active_maintenance = sql"SELECT * FROM [maintenances] WHERE owner_id = $owner_id AND active = 1 AND ends_at >= $now ORDER BY starts_at ASC".query_as<Maintenance>()?
+    let total = views.len().to_i64()
+    let avg_uptime_24h = if total == 0 { 10000i64 } else { uptime_sum / total }
+    let avg_ping_ms = if ping_count == 0 { 0i64 } else { ping_sum / ping_count }
+
+    DashboardPayload {
+        summary: DashboardSummary { total, up, down, paused, pending, open_incidents, avg_uptime_24h, avg_ping_ms },
+        monitors: views,
+        incidents,
+        active_maintenance,
+    }
+}
+
+priv fn build_public_board(slug: str, now: i64) -> Option<PublicBoardPayload> needs { sql.Db } fails { sql.Error } {
+    let board = if slug.is_empty() {
+        sql"SELECT * FROM [boards] WHERE is_public = 1 ORDER BY id ASC LIMIT 1".query_opt<Board>()?
+    } else {
+        sql"SELECT * FROM [boards] WHERE slug = $slug AND is_public = 1".query_opt<Board>()?
+    }
+    let .Some(b) = board else { return .None }
+    let links = sql"SELECT * FROM [boardmonitors] WHERE board_id = ${b.id} ORDER BY sort_order ASC, id ASC".query_as<BoardMonitor>()?
+    let monitors: Vec<PublicMonitorView> = []
+    let any_down = false
+    let any_degraded = false
+    for link in links {
+        if sql"SELECT * FROM [monitors] WHERE id = ${link.monitor_id}".query_opt<Monitor>()? is .Some(m) {
+            let mv = monitor_view_for(m, now)?
+            if mv.last_status == "down" { any_down = true }
+            else if mv.last_status == "degraded" { any_degraded = true }
+            monitors.push(PublicMonitorView {
+                name: mv.name,
+                group_name: mv.group_name,
+                last_status: mv.last_status,
+                last_ping_ms: mv.last_ping_ms,
+                uptime_24h: mv.uptime_24h,
+                bars: mv.bars,
+            })
+        }
+    }
+    let raw_inc = sql"SELECT i.* FROM [incidents] i JOIN [boardmonitors] bm ON bm.monitor_id = i.monitor_id WHERE bm.board_id = ${b.id} ORDER BY i.started_at DESC, i.id DESC LIMIT 15".query_as<Incident>()?
+    let incidents: Vec<PublicIncidentView> = []
+    for inc in raw_inc {
+        incidents.push(PublicIncidentView {
+            title: inc.title.clone(),
+            status: inc.status.clone(),
+            cause: inc.cause.clone(),
+            started_at: inc.started_at,
+            resolved_at: inc.resolved_at,
+        })
+    }
+    let maintenances = sql"SELECT * FROM [maintenances] WHERE owner_id = ${b.owner_id} AND active = 1 AND ends_at >= $now ORDER BY starts_at ASC".query_as<Maintenance>()?
+    let overall_status = if any_down { "major_outage" } else if any_degraded { "degraded" } else { "operational" }
+
+    .Some(PublicBoardPayload {
+        slug: b.slug,
+        title: b.title,
+        description: b.description,
+        overall_status,
+        monitors,
+        incidents,
+        maintenances,
+    })
+}
+
+priv fn delete_monitor_cascade(owner_id: i64, monitor_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        provide { sql.InTx(tx.id()) } {
+            let found = sql"SELECT count(*) FROM [monitors] WHERE id = $monitor_id AND owner_id = $owner_id".scalar<i64>()?
+            if found == 0 { return false }
+            let _ = sql"DELETE FROM [deliverys] WHERE incident_id IN (SELECT id FROM [incidents] WHERE monitor_id = $monitor_id)".exec()?
+            let _ = sql"DELETE FROM [incidents] WHERE monitor_id = $monitor_id".exec()?
+            let _ = sql"DELETE FROM [heartbeats] WHERE monitor_id = $monitor_id".exec()?
+            let _ = sql"DELETE FROM [boardmonitors] WHERE monitor_id = $monitor_id".exec()?
+            let _ = sql"DELETE FROM [monitors] WHERE id = $monitor_id".exec()?
+            live_change([owner_id], [owner_id])?
+            true
+        }
+    })?
+}

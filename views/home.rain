@@ -1,0 +1,264 @@
+<div class="app-frame" id="pulse-app" data-pulse-dashboard="1" data-health="operational">
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <aside class="rail">
+    <div class="rail-brand">
+      <div class="brand-lockup">
+        <span class="brand-badge">
+          <svg class="ekg-icon" viewBox="0 0 28 20" fill="none" aria-hidden="true">
+            <path d="M1 10h6l2.5-7 4 14 3.5-9.5L19 10h8" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <div>
+          <strong>Pulse</strong>
+          <span class="mono micro">TELEMETRY</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="rail-search">
+      <input id="quick-filter" type="search" placeholder="Filter monitors…" aria-label="Filter monitors">
+      <kbd>/</kbd>
+    </div>
+
+    <nav class="rail-nav" aria-label="Sections">
+      <button type="button" class="nav-item active" data-tab="monitors">
+        <span class="nav-label">Monitors</span>
+        <span class="nav-count mono" id="badge-monitors">0</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="incidents">
+        <span class="nav-label">Incidents</span>
+        <span class="nav-count mono" id="badge-incidents">0</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="notifiers">
+        <span class="nav-label">Webhooks</span>
+        <span class="nav-count mono" id="badge-notifiers">—</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="maintenances">
+        <span class="nav-label">Maintenance</span>
+        <span class="nav-count mono" id="badge-maint">—</span>
+      </button>
+      <button type="button" class="nav-item" data-tab="boards">
+        <span class="nav-label">Status Pages</span>
+        <span class="nav-count mono" id="badge-boards">—</span>
+      </button>
+    </nav>
+
+    <div class="rail-footer">
+      <div class="live-chip" id="live-pill">
+        <span class="dot"></span>
+        <span class="live-text">Connecting…</span>
+      </div>
+      <div class="operator-row">
+        <div class="avatar">{@name}</div>
+        <div class="operator-meta">
+          <span class="operator-name">{@name}</span>
+          <span class="muted micro">Operator</span>
+        </div>
+        <div class="logout-slot">{+logout}</div>
+      </div>
+    </div>
+  </aside>
+
+  <main class="stage">
+    <header class="hero-strip">
+      <div class="hero-status">
+        <div class="status-beacon" id="global-beacon"></div>
+        <div>
+          <h1 id="global-headline">All systems operational</h1>
+          <p class="muted" id="global-subline">Watching your endpoints in real time via WebSocket telemetry.</p>
+        </div>
+      </div>
+      <div class="hero-actions">
+        <button type="button" class="btn primary" id="btn-new-monitor">+ New monitor</button>
+      </div>
+    </header>
+
+    <section class="metric-strip" aria-label="Key metrics">
+      <div class="metric">
+        <span class="metric-label">24h Availability</span>
+        <strong class="metric-val mono" id="kpi-uptime">—</strong>
+        <span class="metric-sub muted" id="kpi-ratio">Across active checks</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Avg Response</span>
+        <strong class="metric-val mono" id="kpi-ping">—</strong>
+        <span class="metric-sub muted">Rolling 24h mean</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Monitors</span>
+        <div class="metric-split mono">
+          <span class="c-up" id="kpi-up">0</span>
+          <span class="muted">/</span>
+          <span class="c-down" id="kpi-down">0</span>
+          <span class="muted">/</span>
+          <span class="muted" id="kpi-paused">0</span>
+        </div>
+        <span class="metric-sub muted">Up · Down · Paused</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Open Incidents</span>
+        <strong class="metric-val mono" id="kpi-inc">0</strong>
+        <span class="metric-sub muted" id="kpi-inc-sub">No active outages</span>
+      </div>
+    </section>
+
+    <section class="panel active" id="panel-monitors">
+      <div class="section-bar">
+        <div class="filter-pills" id="status-filters">
+          <button type="button" class="chip active" data-filter="all">All</button>
+          <button type="button" class="chip" data-filter="up">Healthy</button>
+          <button type="button" class="chip" data-filter="down">Degraded / Down</button>
+          <button type="button" class="chip" data-filter="paused">Paused</button>
+        </div>
+        <span class="muted micro mono" id="last-sync">Synced just now</span>
+      </div>
+      <div id="monitors-list" class="groups-stack">
+        <div class="empty-card muted">Loading monitors…</div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-incidents">
+      <div class="section-bar">
+        <h2>Incident Timeline</h2>
+      </div>
+      <div id="incidents-list" class="timeline-stack"></div>
+    </section>
+
+    <section class="panel" id="panel-notifiers">
+      <div class="section-bar">
+        <h2>Alert Webhooks</h2>
+        <button type="button" class="btn primary" id="btn-new-notifier">+ Add webhook</button>
+      </div>
+      <div id="notifiers-list" class="card-stack"></div>
+      <h3 class="subhead">Recent Deliveries</h3>
+      <div id="deliveries-list" class="card-stack"></div>
+    </section>
+
+    <section class="panel" id="panel-maintenances">
+      <div class="section-bar">
+        <h2>Maintenance Windows</h2>
+        <button type="button" class="btn primary" id="btn-new-maint">+ Schedule window</button>
+      </div>
+      <div id="maint-list" class="card-stack"></div>
+    </section>
+
+    <section class="panel" id="panel-boards">
+      <div class="section-bar">
+        <h2>Public Status Pages</h2>
+        <button type="button" class="btn primary" id="btn-new-board">+ Create status page</button>
+      </div>
+      <div id="boards-list" class="card-stack"></div>
+    </section>
+  </main>
+
+  <!-- Slide-over Monitor Inspector -->
+  <div class="drawer-backdrop hidden" id="drawer-backdrop"></div>
+  <aside class="drawer hidden" id="monitor-drawer" aria-label="Monitor details">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-title-row">
+          <span class="pill" id="d-status">up</span>
+          <h2 id="d-name">Monitor</h2>
+        </div>
+        <p class="mono micro muted" id="d-target">—</p>
+      </div>
+      <button type="button" class="icon-btn" id="drawer-close" aria-label="Close">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="drawer-actions">
+        <button type="button" class="btn primary" id="d-check">Run probe now</button>
+        <button type="button" class="btn" id="d-toggle">Pause</button>
+        <button type="button" class="btn danger" id="d-delete">Delete</button>
+      </div>
+      <div class="drawer-stats">
+        <div class="mini-stat"><span class="muted micro">24h Uptime</span><strong class="mono" id="d-uptime">—</strong></div>
+        <div class="mini-stat"><span class="muted micro">Avg Latency</span><strong class="mono" id="d-avg">—</strong></div>
+        <div class="mini-stat"><span class="muted micro">Interval</span><strong class="mono" id="d-interval">—</strong></div>
+      </div>
+      <div class="chart-card">
+        <div class="chart-head">
+          <span class="micro muted">RESPONSE LATENCY (LAST 40 PROBES)</span>
+          <span class="mono micro muted" id="d-range">—</span>
+        </div>
+        <div id="d-chart" class="chart-box"></div>
+      </div>
+      <div class="drawer-section">
+        <h3 class="subhead">Recent Heartbeats</h3>
+        <div id="d-beats" class="beat-log"></div>
+      </div>
+      <div class="drawer-section">
+        <h3 class="subhead">Monitor Incidents</h3>
+        <div id="d-incidents" class="card-stack"></div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Modal Backdrop + Dialogs -->
+  <div class="modal-backdrop hidden" id="modal-backdrop">
+    <div class="modal hidden" id="modal-monitor" role="dialog" aria-labelledby="m-mon-title">
+      <div class="modal-head"><h3 id="m-mon-title">New monitor</h3><button type="button" class="icon-btn" data-close-modal>✕</button></div>
+      <form id="form-monitor" class="modal-form">
+        <label class="field"><span>Name</span><input name="name" required placeholder="Production API"></label>
+        <div class="two-col">
+          <label class="field"><span>Check type</span><select name="kind"><option value="http">HTTP / HTTPS</option><option value="keyword">HTTPS + Keyword</option><option value="tcp">TCP Port</option></select></label>
+          <label class="field"><span>Group</span><input name="group_name" value="Core Services"></label>
+        </div>
+        <label class="field"><span>Target URL or host:port</span><input name="target" required placeholder="https://api.example.com/health"></label>
+        <div class="three-col">
+          <label class="field"><span>Expected HTTP</span><input name="expected_status" type="number" value="200"></label>
+          <label class="field"><span>Interval (s)</span><input name="interval_sec" type="number" value="60" min="10"></label>
+          <label class="field"><span>Retries</span><input name="max_retries" type="number" value="1" min="0" max="10"></label>
+        </div>
+        <label class="field"><span>Body keyword (optional)</span><input name="keyword" placeholder="healthy"></label>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal>Cancel</button>
+          <button type="submit" class="btn primary">Create monitor</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="modal hidden" id="modal-notifier" role="dialog" aria-labelledby="m-not-title">
+      <div class="modal-head"><h3 id="m-not-title">Add webhook notifier</h3><button type="button" class="icon-btn" data-close-modal>✕</button></div>
+      <form id="form-notifier" class="modal-form">
+        <label class="field"><span>Name</span><input name="name" required placeholder="Ops Pager"></label>
+        <label class="field"><span>Format</span><select name="kind"><option value="webhook">JSON Webhook (HMAC-SHA256)</option><option value="slack">Slack Incoming Webhook</option><option value="discord">Discord Webhook</option></select></label>
+        <label class="field"><span>Endpoint URL</span><input name="url" required placeholder="https://hooks.example.com/pulse"></label>
+        <label class="field"><span>Signing secret (optional)</span><input name="secret" type="password" placeholder="Sent as X-Pulse-Signature"></label>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal>Cancel</button>
+          <button type="submit" class="btn primary">Save webhook</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="modal hidden" id="modal-maint" role="dialog" aria-labelledby="m-maint-title">
+      <div class="modal-head"><h3 id="m-maint-title">Schedule maintenance window</h3><button type="button" class="icon-btn" data-close-modal>✕</button></div>
+      <form id="form-maint" class="modal-form">
+        <label class="field"><span>Title</span><input name="title" required placeholder="Database migration"></label>
+        <label class="field"><span>Public note</span><input name="message" placeholder="Alerts are suppressed during this window"></label>
+        <label class="field"><span>Duration (minutes, starting now)</span><input name="duration_min" type="number" value="30" min="5"></label>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal>Cancel</button>
+          <button type="submit" class="btn primary">Start maintenance</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="modal hidden" id="modal-board" role="dialog" aria-labelledby="m-board-title">
+      <div class="modal-head"><h3 id="m-board-title">Create public status page</h3><button type="button" class="icon-btn" data-close-modal>✕</button></div>
+      <form id="form-board" class="modal-form">
+        <div class="two-col">
+          <label class="field"><span>Slug</span><input name="slug" required placeholder="production"></label>
+          <label class="field"><span>Title</span><input name="title" required placeholder="Acme Status"></label>
+        </div>
+        <label class="field"><span>Description</span><input name="description" placeholder="Live availability of our public endpoints"></label>
+        <p class="muted micro">All currently configured monitors will be attached to this page.</p>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal>Cancel</button>
+          <button type="submit" class="btn primary">Publish status page</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>

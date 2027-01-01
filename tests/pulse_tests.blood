@@ -1,0 +1,132 @@
+namespace app
+
+test "Pulse monitor CRUD, validation, cascade delete, and tenant isolation" {
+    provide { WebTests } {
+        install_runtime()?
+        let owner = test_session("PulseOwner")?
+        let outsider = test_session("PulseOutsider")?
+
+        // Create HTTP monitor
+        let created = http.call_req(test_post_json("/api/monitors", owner, r#"{"name":"Primary API","kind":"http","target":"https://example.com/health","expected_status":200,"interval_sec":30,"max_retries":1,"group_name":"Core"}"#, ""))
+        assert created.status == 201
+        let doc = std.json.Doc.parse(created.body_text()?)?
+        let id = doc.root().get("id").get()?.as_i64().get()?
+
+        // Invalid target rejected with 422
+        let bad = http.call_req(test_post_json("/api/monitors", owner, r#"{"name":"Bad","kind":"http","target":"ftp://nope"}"#, ""))
+        assert bad.status == 422
+
+        // Owner can read and pause
+        assert http.call_req(test_get("/api/monitors/$id", owner)).status == 200
+        let paused = http.call_req(test_put_json("/api/monitors/$id", owner, r#"{"active":false}"#))
+        assert paused.status == 200
+        assert paused.body_text()?.contains("\"active\":false")
+
+        // Outsider is strictly denied on read, update, check, and delete
+        assert http.call_req(test_get("/api/monitors/$id", outsider)).status == 403
+        assert http.call_req(test_put_json("/api/monitors/$id", outsider, r#"{"name":"Hijacked"}"#)).status == 403
+        assert http.call_req(test_post_json("/api/monitors/$id/check", outsider, "{}", "")).status == 403
+        assert http.call_req(test_delete("/api/monitors/$id", outsider)).status == 403
+
+        // Owner can trigger on-demand check and cascade delete
+        let chk = http.call_req(test_post_json("/api/monitors/$id/check", owner, "{}", ""))
+        assert chk.status == 202
+        assert http.call_req(test_delete("/api/monitors/$id", owner)).status == 204
+        assert http.call_req(test_get("/api/monitors/$id", owner)).status == 403
+    }
+}
+
+test "Pulse heartbeat state machine: retries, incidents, maintenance suppression, recovery, and uptime" {
+    provide { WebTests } {
+        install_runtime()?
+        let owner = test_session("PulseOps")?
+        let created = http.call_req(test_post_json("/api/monitors", owner, r#"{"name":"Payments","kind":"http","target":"https://pay.example.com","max_retries":1}"#, ""))
+        assert created.status == 201
+        let id = std.json.Doc.parse(created.body_text()?)?.root().get("id").get()?.as_i64().get()?
+
+        // Add a webhook notifier
+        let not_res = http.call_req(test_post_json("/api/notifiers", owner, r#"{"name":"Ops","kind":"webhook","url":"https://hooks.example.com/p","secret":"topsecret"}"#, ""))
+        assert not_res.status == 201
+        assert !not_res.body_text()?.contains("topsecret")
+        assert not_res.body_text()?.contains("\"has_secret\":true")
+
+        // 1st probe UP
+        assert record_probe_result(id, ProbeOutcome { status: "up", http_status: 200, ping_ms: 42, message: "ok" }, 1000)?
+        // 1st failure -> degraded (within max_retries=1), no incident yet
+        assert record_probe_result(id, ProbeOutcome { status: "down", http_status: 503, ping_ms: 120, message: "expected_200_got_503" }, 1060)?
+        assert sql"SELECT count(*) FROM [incidents] WHERE monitor_id = $id".scalar<i64>()? == 0
+
+        // 2nd consecutive failure -> down, opens incident + queues webhook delivery
+        assert record_probe_result(id, ProbeOutcome { status: "down", http_status: 503, ping_ms: 150, message: "expected_200_got_503" }, 1120)?
+        assert sql"SELECT count(*) FROM [incidents] WHERE monitor_id = $id AND status = 'open'".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM [deliverys] WHERE event = 'incident.opened' AND status = 'pending'".scalar<i64>()? == 1
+
+        // Recovery -> resolves incident + queues resolved delivery
+        assert record_probe_result(id, ProbeOutcome { status: "up", http_status: 200, ping_ms: 38, message: "ok" }, 1180)?
+        assert sql"SELECT count(*) FROM [incidents] WHERE monitor_id = $id AND status = 'resolved'".scalar<i64>()? == 1
+        assert sql"SELECT count(*) FROM [deliverys] WHERE event = 'incident.resolved' AND status = 'pending'".scalar<i64>()? == 1
+
+        // Dashboard reflects 2/4 = 50.00% (5000 bp) uptime and 4 sparkbars
+        let dash = http.call_req(test_get("/api/dashboard", owner))
+        assert dash.status == 200
+        let txt = dash.body_text()?
+        assert txt.contains("\"uptime_24h\":5000")
+        assert txt.contains("\"avg_ping_ms\":40")
+    }
+}
+
+test "Pulse public status pages serve unauthenticated HTML and JSON while hiding private boards" {
+    provide { WebTests } {
+        install_runtime()?
+        let owner = test_session("PulseAdmin")?
+        let m = http.call_req(test_post_json("/api/monitors", owner, r#"{"name":"Checkout <v2>","kind":"http","target":"https://shop.example.com"}"#, ""))
+        let mid = std.json.Doc.parse(m.body_text()?)?.root().get("id").get()?.as_i64().get()?
+        assert record_probe_result(mid, ProbeOutcome { status: "up", http_status: 200, ping_ms: 25, message: "ok" }, 2000)?
+
+        // Create a public status page and a private status page
+        let pub_b = http.call_req(test_post_json("/api/boards", owner, "{\"slug\":\"prod\",\"title\":\"Acme <Prod>\",\"description\":\"Live status\",\"is_public\":true,\"monitor_ids\":[$mid]}", ""))
+        assert pub_b.status == 201
+        let priv_b = http.call_req(test_post_json("/api/boards", owner, "{\"slug\":\"internal\",\"title\":\"Secret\",\"description\":\"\",\"is_public\":false,\"monitor_ids\":[$mid]}", ""))
+        assert priv_b.status == 201
+
+        // Unauthenticated HTML page renders safely with HTML escaping
+        let html_res = http.call_req(http.TestReq.new(.Get, "/status?slug=prod"))
+        assert html_res.status == 200
+        let html_body = html_res.body_text()?
+        assert html_body.contains("Acme &lt;Prod&gt;")
+        assert html_body.contains("Checkout &lt;v2&gt;")
+        assert html_body.contains("All Systems Operational")
+
+        // Clean vanity path /status/prod renders identically
+        let vanity_html = http.call_req(http.TestReq.new(.Get, "/status/prod"))
+        assert vanity_html.status == 200
+        assert vanity_html.body_text()?.contains("Acme &lt;Prod&gt;")
+
+        // Unauthenticated JSON endpoints (query + vanity path) work cross-origin with CORS
+        let json_res = http.call_req(http.TestReq.new(.Get, "/api/public/status?slug=prod").header("Origin", "https://badge.example"))
+        assert json_res.status == 200
+        assert json_res.header("access-control-allow-origin") == .Some("*")
+        assert json_res.body_text()?.contains("\"overall_status\":\"operational\"")
+
+        let slug_json = http.call_req(http.TestReq.new(.Get, "/api/public/status/prod").header("Origin", "https://badge.example"))
+        assert slug_json.status == 200
+        assert slug_json.header("access-control-allow-origin") == .Some("*")
+        assert slug_json.body_text()?.contains("\"overall_status\":\"operational\"")
+
+        // Private board returns 404 to anonymous callers
+        assert http.call_req(http.TestReq.new(.Get, "/status?slug=internal")).status == 404
+        assert http.call_req(http.TestReq.new(.Get, "/api/public/status?slug=internal")).status == 404
+    }
+}
+
+test "Pulse webhook HMAC-SHA-256 signing uses crypto.awslc deterministically" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let sig1 = sign_webhook("my-secret", r#"{"event":"incident.opened"}"#)?
+        let sig2 = sign_webhook("my-secret", r#"{"event":"incident.opened"}"#)?
+        let sig3 = sign_webhook("other-secret", r#"{"event":"incident.opened"}"#)?
+        assert sig1.starts_with("sha256=") && sig1.len() == 71
+        assert sig1 == sig2
+        assert sig1 != sig3
+        assert sign_webhook("", "hello")? == ""
+    }
+}

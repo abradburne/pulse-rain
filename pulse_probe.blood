@@ -1,0 +1,230 @@
+namespace app
+
+@derive(std.Json)
+priv struct WebhookPayload {
+    pub event: str,
+    pub incident_id: i64,
+    pub title: str,
+    pub cause: str,
+    pub status: str,
+    pub timestamp: i64,
+}
+
+// Compute X-Pulse-Signature (HMAC-SHA-256) using crypto.awslc.
+pub fn sign_webhook(secret: str, payload: str) -> str needs { crypto.Crypto } fails { crypto.Error } {
+    if secret.is_empty() { return "" }
+    let mac = crypto.Crypto.hmac_sha256(std.bytes.of_str(secret).view_of(), std.bytes.of_str(payload).view_of())?
+    "sha256=${std.enc.hex_32(mac)}"
+}
+
+// Format outbound notification JSON for generic webhook, Slack, or Discord.
+priv fn format_notifier_body(kind: str, event: str, inc: Incident, now: i64) -> str {
+    if kind == "slack" {
+        let icon = if event == "incident.opened" { "ALERT" } else { "RESOLVED" }
+        return "{\"text\":${std.json.encode("[$icon] ${inc.title} — ${inc.cause}")}}"
+    }
+    if kind == "discord" {
+        let icon = if event == "incident.opened" { "ALERT" } else { "RESOLVED" }
+        return "{\"content\":${std.json.encode("[$icon] ${inc.title} — ${inc.cause}")}}"
+    }
+    std.json.encode(WebhookPayload {
+        event: event.clone(),
+        incident_id: inc.id,
+        title: inc.title.clone(),
+        cause: inc.cause.clone(),
+        status: inc.status.clone(),
+        timestamp: now,
+    })
+}
+
+// Probe a single TCP endpoint (`host:port`) and measure connect latency.
+pub fn probe_tcp(target: str) -> ProbeOutcome needs { std.sys.Net, std.sys.Clock } {
+    let normalized = if target.starts_with("localhost:") { "127.0.0.1:${target[10..]}" } else { target.clone() }
+    let addr = (try std.sys.SocketAddr.parse(normalized)).ok() ?? return ProbeOutcome { status: "down", http_status: 0, ping_ms: 0, message: "invalid_tcp_target" }
+    let start_ns = std.sys.Clock.now()
+    let connected = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    let elapsed_ms = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+    match connected {
+        .Ok(sock) => {
+            std.sys.Net.close_quiet(move sock)
+            ProbeOutcome { status: "up", http_status: 0, ping_ms: if elapsed_ms < 1 { 1 } else { elapsed_ms }, message: "tcp_ok" }
+        },
+        .Err(_err) => {
+            ProbeOutcome { status: "down", http_status: 0, ping_ms: elapsed_ms, message: "tcp_connect_failed" }
+        },
+    }
+}
+
+priv fn build_http_probe_request(mon: Monitor) -> http.ClientRequest {
+    let t_ms = if mon.timeout_ms < 500 { 500u64 } else if mon.timeout_ms > 30000 { 30000u64 } else { mon.timeout_ms.to_u64() }
+    let timeout = http.ClientTimeout { connect_ms: t_ms, headers_ms: t_ms, idle_ms: t_ms, total_ms: t_ms }
+    let base = if mon.method == "HEAD" { http.ClientRequest.head(mon.target.clone()) } else { http.ClientRequest.get(mon.target.clone()) }
+    let req = (try base.with_header("User-Agent", "Pulse-Rain/0.1")).ok() ?? http.ClientRequest.get(mon.target.clone())
+    req.with_timeout(timeout).with_max_response_bytes(131072)
+}
+
+priv fn evaluate_http_result(mon: Monitor, res: Result<http.ClientResponse, http.ClientError>, elapsed_ms: i64) -> ProbeOutcome {
+    match res {
+        .Ok(r) => {
+            let code = r.status.to_i64()
+            if code != mon.expected_status {
+                return ProbeOutcome { status: "down", http_status: code, ping_ms: elapsed_ms, message: "expected_${mon.expected_status}_got_$code" }
+            }
+            if mon.kind == "keyword" && !mon.keyword.is_empty() {
+                let body = std.bytes.to_str(r.body.view_of()) ?? ""
+                if !body.contains(mon.keyword) {
+                    return ProbeOutcome { status: "down", http_status: code, ping_ms: elapsed_ms, message: "keyword_missing" }
+                }
+            }
+            ProbeOutcome { status: "up", http_status: code, ping_ms: if elapsed_ms < 1 { 1 } else { elapsed_ms }, message: "ok" }
+        },
+        .Err(err) => {
+            ProbeOutcome { status: "down", http_status: 0, ping_ms: elapsed_ms, message: std.text.show(err) }
+        },
+    }
+}
+
+// Run one probe cycle: finds all active monitors due at `now` (plus any on-demand queued checks),
+// probes all HTTP/HTTPS monitors concurrently via `http.Client.execute_all`, probes TCP monitors,
+// records heartbeats & incidents, and returns the count of monitors probed.
+pub fn run_probe_cycle(now: i64) -> i64
+    needs { sql.Db, http.Client, std.sys.Net, std.sys.Clock } fails { sql.Error }
+{
+    let due = sql"SELECT * FROM [monitors] WHERE active = 1 AND (last_checked_at = 0 OR ($now - last_checked_at) >= interval_sec) ORDER BY last_checked_at ASC LIMIT 32".query_as<Monitor>()?
+    let http_monitors: Vec<Monitor> = []
+    let http_reqs: Vec<http.ClientRequest> = []
+    let probed = 0i64
+
+    for m in due {
+        if m.kind == "tcp" {
+            let out = probe_tcp(m.target)
+            let _ = record_probe_result(m.id, out, now)?
+            probed += 1
+        } else {
+            http_reqs.push(build_http_probe_request(m.clone()))
+            http_monitors.push(m.clone())
+        }
+    }
+
+    if !http_reqs.is_empty() {
+        let start_ns = std.sys.Clock.now()
+        let results = http.Client.execute_all(http_reqs.view_of(), 16)
+        let elapsed_ms = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+        let count = if results.len() < http_monitors.len() { results.len() } else { http_monitors.len() }
+        for i in 0..count {
+            let outcome = evaluate_http_result(http_monitors[i].clone(), results[i].clone(), elapsed_ms)
+            let _ = record_probe_result(http_monitors[i].id, outcome, now)?
+            probed += 1
+        }
+    }
+
+    // Drain any on-demand check requests queued by the web UI via rain_jobs.
+    let job_done = true
+    while job_done {
+        let claimed = claim_job("probes", now)?
+        if claimed is .Some(j) {
+            let mid = std.num.parse_i64(j.args) ?? 0
+            if mid > 0 {
+                if sql"SELECT * FROM [monitors] WHERE id = $mid".query_opt<Monitor>()? is .Some(m) {
+                    let out = if m.kind == "tcp" {
+                        probe_tcp(m.target)
+                    } else {
+                        let start_ns = std.sys.Clock.now()
+                        let res = http.Client.execute_all([build_http_probe_request(m.clone())], 1)
+                        let elapsed_ms = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+                        if !res.is_empty() { evaluate_http_result(m, res[0].clone(), elapsed_ms) }
+                        else { ProbeOutcome { status: "down", http_status: 0, ping_ms: elapsed_ms, message: "empty_batch" } }
+                    }
+                    let _ = record_probe_result(mid, out, now)?
+                    probed += 1
+                }
+            }
+            let _ = finish_job(j, now, "")?
+        } else {
+            job_done = false
+        }
+    }
+    probed
+}
+
+// Deliver all pending webhook notifications with HMAC-SHA-256 signatures via crypto.awslc.
+pub fn run_delivery_cycle(now: i64) -> i64
+    needs { sql.Db, http.Client, crypto.Crypto } fails { sql.Error }
+{
+    let pending = sql"SELECT * FROM [deliverys] WHERE status = 'pending' ORDER BY id ASC LIMIT 20".query_as<Delivery>()?
+    let sent = 0i64
+    for d in pending {
+        let .Some(n) = sql"SELECT * FROM [notifiers] WHERE id = ${d.notifier_id}".query_opt<Notifier>()? else {
+            let _ = sql"UPDATE [deliverys] SET status = 'failed', error_text = 'notifier_missing', sent_at = $now WHERE id = ${d.id}".exec()?
+            continue
+        }
+        let .Some(inc) = sql"SELECT * FROM [incidents] WHERE id = ${d.incident_id}".query_opt<Incident>()? else {
+            let _ = sql"UPDATE [deliverys] SET status = 'failed', error_text = 'incident_missing', sent_at = $now WHERE id = ${d.id}".exec()?
+            continue
+        }
+        let body = format_notifier_body(n.kind, d.event, inc, now)
+        let sig = (try sign_webhook(n.secret, body)).ok() ?? ""
+        let built = try {
+            let r0 = http.ClientRequest.post(n.url.clone())
+                .with_header("Content-Type", "application/json")?
+                .with_header("User-Agent", "Pulse-Rain/0.1")?
+                .with_header("X-Pulse-Event", d.event.clone())?
+                .with_bytes_body(std.bytes.of_str(body))
+                .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 5000, idle_ms: 5000, total_ms: 8000 })
+                .with_max_response_bytes(16384)
+            if !sig.is_empty() { r0.with_header("X-Pulse-Signature", sig)? } else { r0 }
+        }
+        let .Ok(req) = built else {
+            let _ = sql"UPDATE [deliverys] SET status = 'failed', error_text = 'invalid_header', sent_at = $now WHERE id = ${d.id}".exec()?
+            continue
+        }
+        let results = http.Client.execute_all([req], 1)
+        if !results.is_empty() {
+            match results[0].clone() {
+                .Ok(r) => {
+                    let code = r.status.to_i64()
+                    let st = if code >= 200 && code < 300 { "delivered" } else { "failed" }
+                    let err_txt = if st == "delivered" { "" } else { "http_$code" }
+                    let _ = sql"UPDATE [deliverys] SET status = $st, http_status = $code, error_text = $err_txt, sent_at = $now WHERE id = ${d.id}".exec()?
+                },
+                .Err(e) => {
+                    let err_txt = std.text.show(e)
+                    let _ = sql"UPDATE [deliverys] SET status = 'failed', http_status = 0, error_text = $err_txt, sent_at = $now WHERE id = ${d.id}".exec()?
+                },
+            }
+        }
+        sent += 1
+    }
+    sent
+}
+
+// Entrypoint helper for `pulse-worker` binary.
+pub fn run_pulse_worker(once: bool) -> u8
+    needs { sql.Db, http.Client, crypto.Crypto, std.sys.Net, std.sys.Clock, std.sys.Stdio }
+{
+    let tick = try {
+        let now = web_now()
+        let probed = run_probe_cycle(now)?
+        let delivered = run_delivery_cycle(now)?
+        if once {
+            std.sys.Stdio.write_out("{\"ok\":true,\"probed\":$probed,\"delivered\":$delivered}\n") ?? return 1u8
+            return 0u8
+        }
+        0u8
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("pulse-worker error: ${std.text.show(err)}")
+            return 1u8
+        }
+    }
+    let _ = tick
+    if once { return 0u8 }
+    std.sys.Stdio.eprintln("Pulse worker started (polling every 5s)")
+    while true {
+        std.sys.Clock.sleep(std.time.seconds(5))
+        let now = web_now()
+        let _ = run_probe_cycle(now) catch { err => { std.sys.Stdio.eprintln("probe error: ${std.text.show(err)}"); 0i64 } }
+        let _ = run_delivery_cycle(now) catch { err => { std.sys.Stdio.eprintln("delivery error: ${std.text.show(err)}"); 0i64 } }
+    }
+    0u8
+}
